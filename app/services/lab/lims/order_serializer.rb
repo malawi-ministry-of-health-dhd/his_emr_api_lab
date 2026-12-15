@@ -3,6 +3,7 @@
 require_relative 'config'
 require_relative 'order_dto'
 require_relative 'utils'
+require_relative '../order_location_resolver'
 
 module Lab
   module Lims
@@ -20,17 +21,22 @@ module Lab
             _id: Lab::LimsOrderMapping.find_by(order: order)&.lims_id || serialized_order.accession_number,
             tracking_number: serialized_order.accession_number,
             sending_facility: location.name,
-            receiving_facility: serialized_order.target_lab,
+            receiving_facility: serialized_order.target_lab || location.name,
             tests: serialized_order.tests.map { |test| format_test_name(test.name) },
             tests_map: serialized_order.tests,
             patient: format_patient(serialized_order.patient_id),
-            order_location: location.name,
+            order_location: serialized_order.order_location.presence || location.name,
             sample_type: format_sample_type(serialized_order.specimen.name),
             sample_type_map: {
               name: format_sample_type(serialized_order.specimen.name),
               nlims_code: Concept.find(serialized_order.specimen.concept_id).nlims_code
             },
-            sample_status: format_sample_status(serialized_order.specimen.name),
+            # A requested order's sample is not collected yet, whatever specimen was chosen
+            sample_status: if Lab::OrdersService.awaiting_draw?(order)
+                             'specimen_not_collected'
+                           else
+                             format_sample_status(serialized_order.specimen.name)
+                           end,
             sample_statuses: format_sample_status_trail(order),
             test_statuses: format_test_status_trail(order),
             who_order_test: format_orderer(order),
@@ -46,21 +52,7 @@ module Lab
         private
 
         def get_location(location_id, order)
-          # Try to get location from the location_id first
-          location = Location.find_by(location_id: location_id) if location_id.present?
-
-          # Fallback to current health center
-          location ||= Location.current_health_center
-
-          # Last fallback: try to get from order's observation encounter
-          # Use unscoped to find observations/encounters across all locations
-          if location.nil? && order.present?
-            obs = Observation.unscoped.find_by(order_id: order.order_id)
-            if obs.respond_to?(:encounter) && obs.encounter.respond_to?(:location)
-              encounter = Encounter.unscoped.find_by(encounter_id: obs.encounter_id)
-              location = encounter&.location
-            end
-          end
+          location = Lab::OrderLocationResolver.location_for_order(order, fallback_location_id: location_id)
 
           raise 'Current health center not set' unless location
 
@@ -137,12 +129,20 @@ module Lab
 
         def format_sample_status_trail(order)
           return [] if order.concept_id == ConceptName.find_by_name!('Unknown').concept_id
+          return [] if Lab::OrdersService.awaiting_draw?(order)
 
           user = User.unscoped.find(order.creator)
           user = User.unscoped.find(order.discontinued_by) if Order.columns_hash.key?('discontinued_by') && user.blank?
 
+          # When and by whom the label was printed (orders from before the Drawn status: when it was ordered)
+          drawn_status = Observation.where(order_id: order.order_id, value_text: 'Drawn',
+                                           concept_id: ConceptName.where(name: 'Lab Order Status').select(:concept_id))
+                                    .order(:obs_datetime).first
+          user = User.unscoped.find_by(user_id: drawn_status.creator) || user if drawn_status&.creator
+
           drawn_by = PersonName.find_by_person_id(user.user_id)
-          drawn_date = order.discontinued_date || order.start_date if %w[discontinued_date start_date].all? do |column|
+          drawn_date = drawn_status&.obs_datetime
+          drawn_date ||= order.discontinued_date || order.start_date if %w[discontinued_date start_date].all? do |column|
             order.respond_to?(column)
           end
           drawn_date ||= order.date_created
@@ -161,7 +161,7 @@ module Lab
         end
 
         def format_test_status_trail(order)
-          tests = [0, false].include?(order.voided) ? order.tests : Lab::LabOrderSerializer.voided_tests(order)
+          tests = [0, false].include?(order.voided) ? Lab::LabOrderSerializer.order_tests(order) : Lab::LabOrderSerializer.voided_tests(order)
           tests.each_with_object({}) do |test, trail|
             test_name = format_test_name(::Concept.find(test.value_coded).test_catalogue_name)
 

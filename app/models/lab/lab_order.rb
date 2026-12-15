@@ -49,10 +49,13 @@ module Lab
             class_name: '::Lab::LimsOrderMapping',
             foreign_key: :order_id
 
-    # Status trails are stored as observations with concept 'Lab Order Status'
+    # Status trails are stored as observations with concept 'Lab Order Status'.
+    # Ordered by when the status happened, not when it was saved: the pull
+    # worker can save an earlier NLIMS status after a later one was pushed.
     has_many :status_trail_observations,
              lambda {
-               unscoped.where(voided: 0, concept_id: Lab::LabOrder.order_status_concept_id).order(obs_datetime: :asc)
+               unscoped.where(voided: 0, concept_id: Lab::LabOrder.order_status_concept_id)
+                       .order(obs_datetime: :asc, obs_id: :asc)
              },
              class_name: 'Observation',
              foreign_key: :order_id
@@ -66,6 +69,10 @@ module Lab
         .where.not(concept_id: ConceptName.where(name: 'Tests ordered').select(:concept_id))
     end
 
+    # Only checked when start_date is set or changed, so existing future-dated
+    # orders can still be voided or updated during clean-up.
+    validate :start_date_cannot_be_in_the_future, if: :will_save_change_to_start_date?
+
     scope :drawn, -> { where.not(concept_id: ConceptName.where(name: 'Unknown').select(:concept_id)) }
     scope :not_drawn, -> { where(concept_id: ConceptName.where(name: 'Unknown').select(:concept_id)) }
 
@@ -77,6 +84,14 @@ module Lab
               :target_lab,
               :comment_to_fulfiller,
               :tests)
+    end
+
+    # Allows up to tomorrow to cover timezone differences, matching
+    # Lab::Lims::Utils.parse_date.
+    def start_date_cannot_be_in_the_future
+      return if start_date.blank? || start_date.to_date <= Date.current + 1.day
+
+      errors.add(:start_date, 'cannot be in the future')
     end
   end
 end

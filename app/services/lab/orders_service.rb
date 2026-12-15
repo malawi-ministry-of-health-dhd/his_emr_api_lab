@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require_relative 'order_location_resolver'
+require_relative 'lims/exceptions'
+
 module Lab
   ##
   # Manage lab orders.
@@ -50,15 +53,26 @@ module Lab
       # reason_for_test_id: is a concept_id for a (standard) reason of why the test is being carried out
       # requesting_clinician: Name of the clinician requesting the test (defaults to current user)
       def order_test(order_params)
+        serialized_order = nil
+        order_id = nil
+        patient_id = nil
+
         Order.transaction do
           encounter = find_encounter(order_params)
-          if order_params[:accession_number].present? && check_tracking_number(order_params[:accession_number])
-            raise 'Accession number already exists'
+          if order_params[:accession_number].present?
+            begin
+              raise 'Accession number already exists' if check_tracking_number(order_params[:accession_number])
+            rescue Lab::Lims::ValidationUnavailable => e
+              # Log warning but allow order creation to proceed
+              # User should have been prompted to confirm on the frontend
+              Rails.logger.warn("Creating order with unvalidated accession number: #{e.message}")
+            end
           end
 
           order = create_order(encounter, order_params)
 
           attach_test_method(order, order_params) if order_params[:test_method]
+          add_order_location(order, order_params)
 
           # Create initial order status trail
           create_initial_order_status_trail(order)
@@ -68,13 +82,29 @@ module Lab
           # Reload order to include status trails and tests
           order = Lab::LabOrder.prefetch_relationships.find(order.order_id)
 
-          Lab::LabOrderSerializer.serialize_order(
+          serialized_order = Lab::LabOrderSerializer.serialize_order(
             order, requesting_clinician: add_requesting_clinician(order, order_params),
                    reason_for_test: add_reason_for_test(order, order_params),
                    target_lab: add_target_lab(order, order_params),
                    comment_to_fulfiller: add_comment_to_fulfiller(order, order_params)
           )
+
+          # Store IDs for notification after transaction commits
+          order_id = order.order_id
+          patient_id = order.patient_id
         end
+
+        # Publish notification AFTER transaction commits
+        # This ensures the order is visible in the database before rebuilding
+        ActiveSupport::Notifications.instrument(
+          'lab.order_created',
+          patient_id: patient_id,
+          order_id: order_id,
+          accession_number: serialized_order[:accession_number],
+          timestamp: Time.current
+        )
+
+        serialized_order
       end
 
       def attach_test_method(order, order_params)
@@ -115,6 +145,51 @@ module Lab
         Lab::LabOrderSerializer.serialize_order(order)
       end
 
+      # Whether the order is still waiting for its sample: requested, not drawn, and none of its tests moved on
+      # (an order from before the Requested status, or one the lab has already received, is not).
+      def awaiting_draw?(order)
+        order_statuses = Observation.where(order_id: order.order_id, concept_id: status_concept_ids('Lab Order Status'))
+                                    .pluck(:value_text).map(&:to_s)
+        return false unless order_statuses.any? { |status| status.casecmp?('Requested') }
+        return false if order_statuses.any? { |status| status.casecmp?('Drawn') }
+
+        Observation.where(obs_group_id: order_test_ids(order), concept_id: status_concept_ids('Lab Test Status'))
+                   .pluck(:value_text).all? { |status| status.to_s.casecmp?('Requested') }
+      end
+
+      ##
+      # Marks a requested order (and its tests) as drawn, when its label is printed. The order is flagged for the
+      # LIMS push like a specimen update. Returns the serialized order, or nil when it was not waiting to be drawn
+      # (already drawn, reprinted, or already in the lab).
+      def mark_drawn(order_id, date: nil)
+        order = Lab::LabOrder.find(order_id)
+        return nil unless awaiting_draw?(order)
+
+        drawn_at = (Time.zone.parse(date.to_s) if date.present?) || Time.now
+        updated_by = current_user_trail_details
+        Order.transaction do
+          create_order_status_observation(order:, status: 'Drawn', timestamp: drawn_at, updated_by:)
+          Lab::LabTest.where(order_id: order.order_id).each do |test|
+            create_test_status_observation(test:, status: 'Drawn', timestamp: drawn_at, updated_by:)
+          end
+          order.update!(discontinued: true,
+                        discontinued_by: User.current&.user_id,
+                        discontinued_date: Time.now,
+                        discontinued_reason_non_coded: 'Sample drawn/updated')
+        end
+
+        ActiveSupport::Notifications.instrument(
+          'lab.order_status_changed',
+          patient_id: order.patient_id,
+          order_id: order.order_id,
+          new_status: 'Drawn',
+          tracking_number: order.accession_number,
+          timestamp: Time.current
+        )
+
+        Lab::LabOrderSerializer.serialize_order(Lab::LabOrder.prefetch_relationships.find(order.order_id))
+      end
+
       def void_order(order_id, reason)
         order = Lab::LabOrder.includes(%i[requesting_clinician reason_for_test target_lab comment_to_fulfiller],
                                        tests: [:result])
@@ -124,6 +199,7 @@ module Lab
         order.reason_for_test&.void(reason)
         order.comment_to_fulfiller&.void(reason)
         order.target_lab&.void(reason)
+        order_observation(order, Lab::Metadata::ORDER_LOCATION_CONCEPT_NAME)&.void(reason)
 
         order.tests.each { |test| test.void(reason) }
         order.void(reason)
@@ -136,23 +212,23 @@ module Lab
       def update_order_status(order_params)
         # find the order
         order = find_order(order_params['tracking_number'])
-        concept = ConceptName.find_by_name Lab::Metadata::LAB_ORDER_STATUS_CONCEPT_NAME
-        ActiveRecord::Base.transaction do
-          void_order_status(order, concept)
-          Observation.create!(
-            person_id: order.patient_id,
-            encounter_id: order.encounter_id,
-            concept_id: concept.concept_id,
-            order_id: order.id,
-            obs_datetime: order_params['status_time'] || Time.now,
-            value_text: order_params['status'],
-            creator: User.current.id
-          )
 
-          # Save order status trail if available
-          save_order_status_trail(order, order_params) if order_params['status']
-        end
+        # Statuses form the order's trail and the newest one is the current
+        # status, so earlier ones are kept. Voiding them here made the pull
+        # worker re-create the whole trail on its next run, and the two kept
+        # adding copies of the same statuses.
+        save_order_status_trail(order, order_params) if order_params['status']
         create_rejection_notification(order_params) if order_params['status'] == 'test-rejected'
+
+        # Publish notification that order status has changed
+        ActiveSupport::Notifications.instrument(
+          'lab.order_status_changed',
+          patient_id: order.patient_id,
+          order_id: order.order_id,
+          new_status: order_params['status'],
+          tracking_number: order_params['tracking_number'],
+          timestamp: Time.current
+        )
       end
 
       def update_order_result(order_params)
@@ -198,18 +274,26 @@ module Lab
         save_test_status_trails_from_nlims(order, order_params['tests']) if order_params['tests']
 
         Lab::Lims::PullWorker.new(nil).process_order(order_dto)
+
+        # Units, ranges, remarks and culture (NLIMS sends them beside `results`)
+        return unless ResultDetails.apply_from_nlims(order.order_id, order_params['nlims_tests'])
+
+        ActiveSupport::Notifications.instrument('lab.results_saved', patient_id: order.patient_id,
+                                                                     order_id: order.order_id, timestamp: Time.current)
       end
 
-      def lab_orders(start_date, end_date, concept_id = nil, include_data: false)
-        tests = Lab::LabTest.where('date_created >= ? AND date_created <= ?', start_date, end_date)
+      def lab_orders(start_date, end_date, concept_id = nil, include_data: false, location_id: nil)
+        tests = Lab::LabTest.unscoped.where('date_created >= ? AND date_created <= ?', start_date, end_date)
+        tests = tests.where(voided: false, concept: ConceptName.where(name: Lab::Metadata::TEST_TYPE_CONCEPT_NAME))
         tests = tests.where(value_coded: concept_id) if concept_id
+        tests = tests.where(location_id: location_id) if location_id
         orders = Lab::LabOrder.where(order_id: tests.pluck(:order_id))
         data = {
           count: orders.count,
-          last_order_date: Lab::LabOrder.last&.start_date&.to_date,
+          last_order_date: last_order_date(location_id),
           lab_orders: []
         }
-        if include_data
+        if (include_data.present? && include_data == 'true')
           data[:lab_orders] = orders.map do |order|
             Lab::LabOrderSerializer.serialize_order(
               order, requesting_clinician: order.requesting_clinician,
@@ -223,6 +307,19 @@ module Lab
 
       private
 
+      # Without a location this is the latest lab order overall (unchanged behaviour). With a location
+      # it is the latest lab order whose tests were drawn there, so a central EMR serving many sites
+      # reports each site's own last order instead of the latest order across all sites.
+      def last_order_date(location_id)
+        return Lab::LabOrder.last&.start_date&.to_date if location_id.blank?
+
+        order_ids = Lab::LabTest.unscoped
+                                .where(voided: false, location_id:,
+                                       concept: ConceptName.where(name: Lab::Metadata::TEST_TYPE_CONCEPT_NAME))
+                                .select(:order_id)
+        Lab::LabOrder.where(order_id: order_ids).maximum(:start_date)&.to_date
+      end
+
       def create_rejection_notification(order_params)
         order = find_order order_params['tracking_number']
         data = { type: 'LIMS',
@@ -230,9 +327,9 @@ module Lab
                  accession_number: order&.accession_number,
                  order_date: order&.start_date,
                  arv_number: find_arv_number(order.patient_id),
-                 patient_id: result.person_id,
+                 patient_id: order.patient_id,
                  ordered_by: order&.provider&.person&.name,
-                 rejection_reason: order_params['comments'] }.as_json
+                 rejection_reason: order_params['comments'].presence || order_params['status_reason'] }.as_json
         NotificationService.new.create_notification('LIMS', data)
       end
 
@@ -276,9 +373,14 @@ module Lab
         encounter_id = order_params[:encounter_id] || order_params[:encounter]
         patient_id = order_params[:patient_id] || order_params[:patient]
         visit = order_params[:visit]
+        location_id = location_id_from_order_params(order_params)
 
-        return Encounter.find(encounter_id) if order_params[:encounter] || order_params[:encounter_id]
-        raise StandardError, 'encounter_id|uuid or patient_id|uuid required' unless order_params[:patient]
+        if order_params[:encounter] || order_params[:encounter_id]
+          encounter = Encounter.unscoped.find(encounter_id)
+          encounter.update!(location_id:) if location_id.present? && encounter.respond_to?(:location_id) && encounter.location_id.blank?
+          return encounter
+        end
+        raise StandardError, 'encounter_id|uuid or patient_id|uuid required' unless patient_id
 
         encounter = Encounter.new
         encounter.patient = Patient.find(patient_id)
@@ -289,6 +391,7 @@ module Lab
         if Encounter.column_names.include?('program_id') && order_params[:program_id].present?
           encounter.program_id = order_params[:program_id]
         end
+        encounter.location_id = location_id if Encounter.column_names.include?('location_id') && location_id.present?
         encounter.save!
         encounter.reload
       end
@@ -324,16 +427,29 @@ module Lab
       end
 
       def accession_number_exists?(accession_number)
-        Lab::LabOrder.where(accession_number:).exists?
+        Lab::LabOrder.unscoped.where(accession_number:, voided: 0).exists?
       end
 
       def nlims_accession_number_exists?(accession_number)
-        config = YAML.load_file('config/application.yml')
+        # No config file means NLIMS is not configured, same as no lims_api entry.
+        config_path = Rails.root.join('config', 'application.yml')
+        return false unless File.exist?(config_path)
+
+        config = YAML.load_file(config_path)
         return false unless config['lims_api']
 
         # fetch from the rest api and check if it exists
         lims_api = Lab::Lims::ApiFactory.create_api
         lims_api.verify_tracking_number(accession_number).present?
+      rescue StandardError => e
+        # Log the error for debugging
+        Rails.logger.error("Failed to verify accession number with NLIMS: #{e.message}")
+        Rails.logger.error(e.backtrace.join("\n"))
+
+        # Raise a specific exception indicating validation is unavailable
+        # This allows the controller to handle it differently than "accession exists"
+        raise Lab::Lims::ValidationUnavailable,
+              "Failed to communicate with external service: #{e.message}"
       end
 
       ##
@@ -384,10 +500,33 @@ module Lab
         )
       end
 
+      ##
+      # Attach the ward/area within the facility the order came from. It is
+      # sent to LIMS as the order location; the facility stays the sending
+      # facility. Skipped (not raised) where the concept doesn't exist yet so
+      # ordering keeps working on sites that haven't created it.
+      def add_order_location(order, params)
+        return nil if params['order_location'].blank?
+
+        unless ConceptName.exists?(name: Lab::Metadata::ORDER_LOCATION_CONCEPT_NAME)
+          Rails.logger.warn("Concept '#{Lab::Metadata::ORDER_LOCATION_CONCEPT_NAME}' missing; " \
+                            "order location not saved for order ##{order.order_id}")
+          return nil
+        end
+
+        create_order_observation(
+          order,
+          Lab::Metadata::ORDER_LOCATION_CONCEPT_NAME,
+          params[:date],
+          value_text: params['order_location']
+        )
+      end
+
       def create_order_observation(order, concept_name, date, **values)
         # Use unscoped to find user regardless of location context
         creator = User.unscoped.find_by(username: 'lab_daemon')
         User.current ||= creator
+        values[:location_id] ||= Lab::OrderLocationResolver.location_id_for_order(order)
         Observation.create!(
           order:,
           encounter_id: order.encounter_id,
@@ -409,29 +548,41 @@ module Lab
       def update_reason_for_test(order, concept_id, force_update: false)
         raise InvalidParameterError, "Reason for test can't be blank" if concept_id.blank?
 
-        return if order.reason_for_test&.value_coded == concept_id
+        current_reason_for_test = order_observation(order, Lab::Metadata::REASON_FOR_TEST_CONCEPT_NAME)
+        return if current_reason_for_test&.value_coded == concept_id
 
-        if order.reason_for_test&.value_coded && !force_update
+        if current_reason_for_test&.value_coded && !force_update
           raise InvalidParameterError,
                 "Can't change reason for test once set"
         end
 
-        order.reason_for_test&.delete
+        current_reason_for_test&.delete
         date = order.start_date if order.respond_to?(:start_date)
         date ||= order.date_created
         add_reason_for_test(order, date: date, reason_for_test_id: concept_id)
       end
 
-      def void_order_status(order, concept)
-        Observation.where(order_id: order.id, concept_id: concept.concept_id).each do |obs|
-          obs.void('New Status Received from LIMS')
-        end
+      def location_id_from_order_params(order_params)
+        order_params[:location_id] ||
+          order_params[:order_location_id] ||
+          Lab::OrderLocationResolver.location_from_name(order_params[:order_location])&.location_id ||
+          Lab::OrderLocationResolver.location_from_name(order_params['order_location'])&.location_id ||
+          Lab::OrderLocationResolver.location_from_name(order_params[:target_lab])&.location_id ||
+          Lab::OrderLocationResolver.location_from_name(order_params['target_lab'])&.location_id
       end
 
+      def order_observation(order, concept_name)
+        concept = ConceptName.where(name: concept_name).select(:concept_id)
+        Observation.unscoped.where(order_id: order.order_id, concept_id: concept, voided: 0)
+                   .order(:date_created, :obs_id)
+                   .first
+      end
+
+      # A new order is only requested: it is drawn once its label is printed (see mark_drawn).
       def create_initial_order_status_trail(order)
         create_order_status_observation(
           order: order,
-          status: 'Drawn',
+          status: 'Requested',
           timestamp: order.start_date || order.date_created || Time.now,
           updated_by: {
             'first_name' => User.current&.person&.names&.first&.given_name,
@@ -444,12 +595,29 @@ module Lab
         Rails.logger.warn("Failed to create initial order status trail: #{e.message}")
       end
 
+      def current_user_trail_details
+        {
+          'first_name' => User.current&.person&.names&.first&.given_name,
+          'last_name' => User.current&.person&.names&.first&.family_name,
+          'id' => User.current&.user_id&.to_s,
+          'phone_number' => nil
+        }
+      end
+
+      def status_concept_ids(name)
+        ConceptName.where(name:).select(:concept_id)
+      end
+
+      def order_test_ids(order)
+        Lab::LabTest.where(order_id: order.order_id).select(:obs_id)
+      end
+
       def save_order_status_trail(order, status_params)
         create_order_status_observation(
           order: order,
           status: status_params['status'],
           timestamp: status_params['status_time'] || Time.now,
-          updated_by: status_params['updated_by'] || {}
+          updated_by: ResultDetails.status_by(status_params)
         )
       end
 
@@ -461,7 +629,7 @@ module Lab
             order: order,
             status: trail_entry['status'],
             timestamp: trail_entry['timestamp'],
-            updated_by: trail_entry['updated_by'] || {}
+            updated_by: ResultDetails.status_by(trail_entry)
           )
         end
       end
@@ -480,8 +648,8 @@ module Lab
           concept = Lab::Lims::Utils.find_concept_by_name(test_name)
           next unless concept
 
-          # Find the test observation
-          test = order.tests.find_by(value_coded: concept.concept_id)
+          # Find the test observation without the daemon's current-location scope.
+          test = Lab::LabTest.unscoped.find_by(order_id: order.order_id, value_coded: concept.concept_id, voided: 0)
           next unless test
 
           # Save each status trail entry
@@ -490,7 +658,7 @@ module Lab
               test: test,
               status: trail_entry['status'],
               timestamp: trail_entry['timestamp'],
-              updated_by: trail_entry['updated_by'] || {}
+              updated_by: ResultDetails.status_by(trail_entry)
             )
           end
         end
@@ -506,8 +674,8 @@ module Lab
           return
         end
 
-        # Check if this exact status already exists
-        return if Observation.unscoped.exists?(
+        # Check if this exact status already exists; keep a rejection reason the lab added later
+        existing_status = Observation.unscoped.find_by(
           person_id: order.patient_id,
           order_id: order.order_id,
           concept_id: order_status_concept.concept_id,
@@ -515,6 +683,9 @@ module Lab
           obs_datetime: timestamp,
           voided: 0
         )
+        return ResultDetails.fill_status_reason(existing_status, updated_by) if existing_status
+
+        location_id = Lab::OrderLocationResolver.location_id_for_order(order)
 
         # Create status observation
         Observation.create!(
@@ -525,7 +696,8 @@ module Lab
           value_text: status, # Store status as text
           obs_datetime: timestamp,
           comments: updated_by.to_json,
-          creator: User.current&.user_id || 1,
+          creator: User.current&.user_id,
+          location_id:,
           date_created: Time.now,
           uuid: SecureRandom.uuid
         )
@@ -544,8 +716,8 @@ module Lab
           return
         end
 
-        # Check if this exact status already exists
-        return if Observation.unscoped.exists?(
+        # Check if this exact status already exists; keep a rejection reason the lab added later
+        existing_status = Observation.unscoped.find_by(
           person_id: test.person_id,
           obs_group_id: test.obs_id,
           concept_id: test_status_concept.concept_id,
@@ -553,6 +725,9 @@ module Lab
           obs_datetime: timestamp,
           voided: 0
         )
+        return ResultDetails.fill_status_reason(existing_status, updated_by) if existing_status
+
+        location_id = Lab::OrderLocationResolver.location_id_for_test(test)
 
         # Create status observation
         Observation.create!(
@@ -563,7 +738,8 @@ module Lab
           value_text: status, # Store status as text
           obs_datetime: timestamp,
           comments: updated_by.to_json,
-          creator: User.current&.user_id || 1,
+          creator: User.current&.user_id,
+          location_id:,
           date_created: Time.now,
           uuid: SecureRandom.uuid
         )

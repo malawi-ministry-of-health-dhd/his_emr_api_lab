@@ -12,6 +12,11 @@ module Lab
 
         START_DATE = Time.parse('2024-09-03').freeze
 
+        # How long to wait before asking NLIMS again about an order that still
+        # has no results. Orders that never get results (rejected or abandoned
+        # samples) would otherwise be fetched from NLIMS on every pull.
+        RESULTS_RECHECK_INTERVAL = 30.minutes
+
         def initialize(config)
           @config = config
         end
@@ -19,16 +24,22 @@ module Lab
         def create_order(order_dto)
           response = in_authenticated_session do |headers|
             Rails.logger.info("Pushing order ##{order_dto[:tracking_number]} to LIMS")
+            payload = make_create_params(order_dto)
             if order_dto['sample_type'].casecmp?('not_specified')
-              RestClient.post(expand_uri('orders/requests', api_version: 'v2'), make_create_params(order_dto),
-                              headers)
+              RestClient.post(expand_uri('orders/requests', api_version: 'v2'), payload.to_json,
+                              json_headers(headers))
             else
-              RestClient.post(expand_uri('orders', api_version: 'v2'), make_create_params(order_dto), headers)
+              RestClient.post(expand_uri('orders', api_version: 'v2'), payload.to_json, json_headers(headers))
             end
           end
 
           data = JSON.parse(response.body)
-          update_order_results(order_dto) unless data['message'].casecmp?('Order already available')
+          if data['message'].casecmp?('Order already available')
+            # NLIMS may have taken the order straight from MaHIS's CouchDB before its label was printed
+            push_sample_collection(order_dto)
+          else
+            update_order_results(order_dto)
+          end
 
           ActiveSupport::HashWithIndifferentAccess.new(
             id: order_dto.fetch(:_id, order_dto[:tracking_number]),
@@ -47,14 +58,14 @@ module Lab
 
           response = in_authenticated_session do |headers|
             RestClient.post(expand_uri("tests/#{acknowledgement_dto[:tracking_number]}/acknowledge_test_results_receipt", api_version: 'v2'), {
-                              test_type: {
-                                name: test_concept.test_catalogue_name,
-                                nlims_code: test_concept.nlims_code
-                              },
-                              date_acknowledged: acknowledgement_dto[:date_acknowledged],
-                              recipient_type: acknowledgement_dto[:recipient_type],
-                              acknowledged_by: 'emr_at_facility'
-                            }, headers)
+              test_type: {
+                name: test_concept.test_catalogue_name,
+                nlims_code: test_concept.nlims_code
+              },
+              date_acknowledged: acknowledgement_dto[:date_acknowledged],
+              recipient_type: acknowledgement_dto[:recipient_type],
+              acknowledged_by: 'emr_at_facility'
+            }.to_json, json_headers(headers))
           end
           Rails.logger.info("Acknowledged order ##{acknowledgement_dto} in LIMS. Response: #{response}")
           JSON.parse(response)
@@ -63,10 +74,22 @@ module Lab
           { 'status' => 500, 'message' => e.message }
         end
 
+        def push_sample_collection(order_dto)
+          return unless order_dto[:sample_status] == 'specimen_collected'
+          return if sample_drawn_status(order_dto).last.nil?
+
+          in_authenticated_session do |headers|
+            RestClient.put(expand_uri("orders/#{order_dto[:tracking_number]}", api_version: 'v2'),
+                           make_update_params(order_dto).to_json, json_headers(headers))
+          end
+        rescue StandardError => e
+          Rails.logger.error("Failed to push sample collection of ##{order_dto[:tracking_number]} to LIMS: #{e.message}")
+        end
+
         def update_order(_id, order_dto)
           in_authenticated_session do |headers|
             RestClient.put(expand_uri("orders/#{order_dto[:tracking_number]}", api_version: 'v2'),
-                           make_update_params(order_dto), headers)
+                           make_update_params(order_dto).to_json, json_headers(headers))
           end
 
           update_order_results(order_dto)
@@ -74,19 +97,15 @@ module Lab
           { tracking_number: order_dto[:tracking_number] }
         end
 
-        def consume_orders(*_args, patient_id: nil, start_date: nil, **_kwargs)
-          orders_pending_updates(patient_id, start_date: start_date).each do |order|
+        def consume_orders(*_args, patient_id: nil, start_date: nil, accession_numbers: [], **_kwargs)
+          orders_pending_updates(patient_id, start_date: start_date,
+                                             accession_numbers: accession_numbers).each do |order|
             order_dto = Lab::Lims::OrderSerializer.serialize_order(order)
 
             # Always fetch the full order from NLIMS to get status trails
             begin
               lims_order = find_lims_order(order.accession_number)
               patch_order_dto_with_lims_order!(order_dto, lims_order)
-
-              Rails.logger.debug("NLIMS order structure for #{order.accession_number}:")
-              Rails.logger.debug("  Has 'order' key: #{lims_order.key?('order')}")
-              Rails.logger.debug("  Has 'data' key: #{lims_order.key?('data')}")
-              Rails.logger.debug("  Top level keys: #{lims_order.keys.inspect}")
 
               # Also extract status trails from the NLIMS order
               # Note: NLIMS might return order data under 'order' or 'data.order'
@@ -104,7 +123,11 @@ module Lab
                     timestamp_key => {
                       'status_id' => trail['status_id'],
                       'status' => trail['status'],
-                      'updated_by' => trail['updated_by']
+                      'updated_by' => trail['updated_by'],
+                      'status_reason' => trail['status_reason'],
+                      'person_talked_to' => trail['person_talked_to'],
+                      'collected_by' => trail['collected_by'],
+                      'collection_time' => trail['collection_time']
                     }
                   }
                   Rails.logger.debug("  Added order status: #{trail['status']} at #{timestamp_key}")
@@ -119,6 +142,11 @@ module Lab
               tests_data = lims_order['tests'] || lims_order.dig('data', 'tests') || []
               if tests_data.is_a?(Array)
                 Rails.logger.debug("Processing #{tests_data.size} tests from NLIMS")
+                # The tests NLIMS has on the order, which may include tests the
+                # lab added after the order left the EMR (see PullWorker#add_tests_from_lims).
+                order_dto['lims_tests'] = tests_data.filter_map { |test| lims_test_entry(test) }
+                # Units, ranges, remarks and culture (see Lab::ResultDetails.apply_from_nlims)
+                order_dto['nlims_tests'] = tests_data
                 order_dto['test_statuses'] ||= {}
                 tests_data.each do |test|
                   next unless test['status_trail'].is_a?(Array)
@@ -134,7 +162,11 @@ module Lab
                     order_dto['test_statuses'][test_name][timestamp_key] = {
                       'status_id' => trail['status_id'],
                       'status' => trail['status'],
-                      'updated_by' => trail['updated_by']
+                      'updated_by' => trail['updated_by'],
+                      'status_reason' => trail['status_reason'],
+                      'person_talked_to' => trail['person_talked_to'],
+                      'collected_by' => trail['collected_by'],
+                      'collection_time' => trail['collection_time']
                     }
                   end
                 end
@@ -144,7 +176,7 @@ module Lab
             end
 
             # Try to fetch results if available
-            if order_dto['test_results'].empty?
+            if lims_results_needed?(order_dto)
               begin
                 patch_order_dto_with_lims_results!(order_dto, find_lims_results(order.accession_number))
               rescue InvalidParameters => e
@@ -176,7 +208,8 @@ module Lab
             in_authenticated_session do |headers|
               date_voided, voided_status = find_test_status(order_dto, test.name, 'Voided')
               params = make_void_test_params(tracking_number, test, voided_status['updated_by'], date_voided)
-              RestClient.put(expand_uri("tests/#{tracking_number}", api_version: 'v2'), params.to_json, headers)
+              RestClient.put(expand_uri("tests/#{tracking_number}", api_version: 'v2'), params.to_json,
+                             json_headers(headers))
             end
           end
         end
@@ -277,6 +310,10 @@ module Lab
           raise InvalidParameters, body['message']
         end
 
+        def json_headers(headers)
+          headers.merge('Content-Type' => 'application/json', 'Accept' => 'application/json')
+        end
+
         ##
         # Takes a LIMS API relative URI and converts it to a full URL.
         def expand_uri(uri, api_version: 'v1')
@@ -328,16 +365,31 @@ module Lab
               date_of_birth: order_dto.fetch(:patient).fetch(:dob)
             },
             tests: order_dto.fetch(:tests_map).map do |test|
-              concept = ::Concept.find(test.concept_id)
+              concept = test_type_concept(test)
               {
                 test_type: {
                   name: concept.test_catalogue_name,
                   nlims_code: concept.nlims_code,
                   method_of_testing: test&.test_method&.name
-                }
+                }.compact
               }
             end
           }
+        end
+
+        def test_type_concept(test)
+          concept = ::Concept.find(test.concept_id)
+          return concept if concept.nlims_code.to_s.match?(/\ANLIMS_TT_/)
+
+          parent_test_types = ConceptSet.where(concept_id: concept.concept_id).filter_map do |concept_set|
+            parent = ::Concept.find_by(concept_id: concept_set.concept_set)
+            parent if parent&.nlims_code.to_s.match?(/\ANLIMS_TT_/)
+          end.uniq(&:concept_id)
+
+          return parent_test_types.first if parent_test_types.one?
+
+          Rails.logger.warn("Could not resolve test type for concept ##{concept.concept_id} (#{concept.test_catalogue_name})")
+          concept
         end
 
         ##
@@ -350,13 +402,40 @@ module Lab
             sample_type: order_dto.fetch(:sample_type_map),
             updated_by: status.fetch(:updated_by),
             status_trail: [
-              updated_by: {
-                first_name: status.fetch(:updated_by).fetch(:first_name),
-                last_name: status.fetch(:updated_by).fetch(:last_name),
-                id_number: status.fetch(:updated_by).fetch(:id)
+              {
+                # Named so NLIMS records the collection (and draws the order's requested tests)
+                status: 'specimen_collected',
+                timestamp: sample_drawn_time(order_dto),
+                updated_by: {
+                  first_name: status.fetch(:updated_by).fetch(:first_name),
+                  last_name: status.fetch(:updated_by).fetch(:last_name),
+                  id: status.fetch(:updated_by).fetch(:id),
+                  id_number: status.fetch(:updated_by).fetch(:id),
+                  phone_number: status.fetch(:updated_by)[:phone_number]
+                }
               }
             ]
           }
+        end
+
+        ##
+        # Full date and time the sample was drawn (sample_drawn_status only has the date)
+        def sample_drawn_time(order_dto)
+          order_dto[:sample_statuses].each do |trail_entry|
+            date, = trail_entry.each_pair.find { |_date, status| status['status'].casecmp?('Drawn') }
+            return trail_key_to_time(date) if date
+          end
+
+          order_dto['date_created']
+        end
+
+        ##
+        # A status trail key (local YYYYMMDDHHmmss) as ISO 8601 with this app's
+        # offset; without it an NLIMS in another time zone reads the time as its own.
+        def trail_key_to_time(key)
+          Time.zone.strptime(key.to_s, '%Y%m%d%H%M%S').iso8601
+        rescue ArgumentError
+          key
         end
 
         ##
@@ -384,6 +463,25 @@ module Lab
           orderer = order_dto[:who_order_test]
 
           "#{orderer[:first_name]} #{orderer[:last_name]}"
+        end
+
+        # A test on the NLIMS order, dated by its earliest known time.
+        # Fetch results from LIMS when a test on the order still has none here,
+        # e.g. a test the lab added to an order that already had results.
+        # Tests that already have results are left alone (PullWorker#update_results).
+        def lims_results_needed?(order_dto)
+          order_dto['test_results'].blank? ||
+            (Array(order_dto['tests']) - order_dto['test_results'].keys).any?
+        end
+
+        def lims_test_entry(test)
+          name = test.dig('test_type', 'name')
+          return nil if name.blank?
+
+          times = Array.wrap(test['status_trail']).filter_map { |trail| trail['timestamp'].presence }
+          times << test['time_updated'] if test['time_updated'].present?
+
+          { 'name' => name, 'date' => times.min_by { |time| Time.zone.parse(time.to_s) } }
         end
 
         def find_lims_order(tracking_number)
@@ -506,7 +604,8 @@ module Lab
             in_authenticated_session do |headers|
               params = make_update_test_params(order_dto, test_name, results)
 
-              RestClient.put(expand_uri("tests/#{order_dto['tracking_number']}", api_version: 'v2'), params, headers)
+              RestClient.put(expand_uri("tests/#{order_dto['tracking_number']}", api_version: 'v2'), params.to_json,
+                             json_headers(headers))
             end
           end
         end
@@ -539,7 +638,7 @@ module Lab
               date, status = trail_entry.each_pair.first
               {
                 status: status['status'],
-                timestamp: date,
+                timestamp: trail_key_to_time(date),
                 updated_by: {
                   first_name: status.fetch('updated_by').fetch('first_name'),
                   last_name: status.fetch('updated_by').fetch('last_name'),
@@ -575,27 +674,40 @@ module Lab
               nlims_code: ::Concept.find(test.concept_id).nlims_code
             },
             status_trail: [
-              updated_by: {
-                first_name: voided_by[:first_name],
-                last_name: voided_by[:last_name],
-                id_number: voided_by[:id]
+              {
+                updated_by: {
+                  first_name: voided_by[:first_name],
+                  last_name: voided_by[:last_name],
+                  id_number: voided_by[:id]
+                }
               }
             ]
           }
         end
 
-        def orders_pending_updates(patient_id = nil, start_date: nil)
-          Rails.logger.info('Looking for orders that need to be updated...')
+        def orders_pending_updates(patient_id = nil, start_date: nil, accession_numbers: [])
+          Rails.logger.info("Looking for orders that need to be updated... [patient_id=#{patient_id}] [start_date=#{start_date}]")
           orders = {}
-
-          orders_without_specimen(patient_id, start_date: start_date).each { |order| orders[order.order_id] = order }
-          orders_without_results(patient_id, start_date: start_date).each { |order| orders[order.order_id] = order }
-          orders_without_reason(patient_id, start_date: start_date).each { |order| orders[order.order_id] = order }
+          Rails.logger.info('Fetching orders without specimen...')
+          orders_without_specimen(patient_id, start_date: start_date,
+                                              accession_numbers: accession_numbers).each do |order|
+            orders[order.order_id] = order
+          end
+          Rails.logger.info('Fetching orders without results...')
+          orders_without_results(patient_id, start_date: start_date,
+                                             accession_numbers: accession_numbers).each do |order|
+            orders[order.order_id] = order
+          end
+          Rails.logger.info('Fetching orders without reason...')
+          orders_without_reason(patient_id, start_date: start_date,
+                                            accession_numbers: accession_numbers).each do |order|
+            orders[order.order_id] = order
+          end
 
           orders.values
         end
 
-        def orders_without_specimen(patient_id = nil, start_date: nil)
+        def orders_without_specimen(patient_id = nil, start_date: nil, accession_numbers: [])
           Rails.logger.debug('Looking for orders without a specimen')
           unknown_specimen = ConceptName.where(name: Lab::Metadata::UNKNOWN_SPECIMEN)
                                         .select(:concept_id)
@@ -603,21 +715,32 @@ module Lab
                                 .where.not(accession_number: Lab::LimsOrderMapping.select(:lims_id))
           orders = orders.where(patient_id:) if patient_id
           orders = orders.where('orders.date_created >= ?', start_date) if start_date
+          orders = orders.where(accession_number: accession_numbers) if accession_numbers.any?
 
           orders
         end
 
-        def orders_without_results(patient_id = nil, start_date: nil)
+        def orders_without_results(patient_id = nil, start_date: nil, accession_numbers: [])
           Rails.logger.debug('Looking for orders without a result')
           # Lab::OrdersSearchService.find_orders_without_results(patient_id: patient_id)
           #                         .where.not(accession_number: Lab::LimsOrderMapping.select(:lims_id).where("pulled_at IS NULL"))
           orders = Lab::OrdersSearchService.find_orders_without_results(patient_id:)
-                                           .where(order_id: Lab::LimsOrderMapping.select(:order_id))
+                                           .where(order_id: mappings_due_for_results_check(patient_id, accession_numbers)
+                                                              .select(:order_id))
           orders = orders.where('orders.date_created >= ?', start_date) if start_date
+          orders = orders.where(accession_number: accession_numbers) if accession_numbers.any?
           orders
         end
 
-        def orders_without_reason(patient_id = nil, start_date: nil)
+        # Skips orders pulled within RESULTS_RECHECK_INTERVAL, unless a patient's
+        # orders or specific accession numbers were asked for (a manual re-sync).
+        def mappings_due_for_results_check(patient_id, accession_numbers)
+          return Lab::LimsOrderMapping.all if patient_id.present? || accession_numbers.any?
+
+          Lab::LimsOrderMapping.where('pulled_at IS NULL OR pulled_at < ?', RESULTS_RECHECK_INTERVAL.ago)
+        end
+
+        def orders_without_reason(patient_id = nil, start_date: nil, accession_numbers: [])
           Rails.logger.debug('Looking for orders without a reason for test')
           orders = Lab::LabOrder.joins(:reason_for_test)
                                 .merge(Observation.where(value_coded: nil, value_text: nil))
@@ -625,17 +748,19 @@ module Lab
                                 .where.not(accession_number: Lab::LimsOrderMapping.select(:lims_id))
           orders = orders.where(patient_id:) if patient_id
           orders = orders.where('orders.date_created >= ?', start_date) if start_date
+          orders = orders.where(accession_number: accession_numbers) if accession_numbers.any?
 
           orders
         end
 
-        # Converts ISO 8601 timestamp to YYYYMMDDHHmmss format
+        # Converts ISO 8601 timestamp to YYYYMMDDHHmmss format, in this app's time zone.
+        # Status trail keys are read back as local time (Time.zone.strptime), and an
+        # NLIMS in another zone (a master on UTC) sends e.g. 19:35:32Z for 21:35:32 here.
         def convert_timestamp_to_key(timestamp)
           return timestamp if timestamp.nil? || timestamp.empty?
 
           begin
-            # Parse ISO 8601 timestamp and format as YYYYMMDDHHmmss
-            Time.parse(timestamp).strftime('%Y%m%d%H%M%S')
+            Time.zone.parse(timestamp).strftime('%Y%m%d%H%M%S')
           rescue StandardError => e
             Rails.logger.warn("Failed to parse timestamp '#{timestamp}': #{e.message}")
             # Fallback: remove all non-digits

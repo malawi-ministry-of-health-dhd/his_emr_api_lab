@@ -1,19 +1,25 @@
 # frozen_string_literal: true
 
+require_relative '../order_location_resolver'
+
 module Lab
   module Lims
     ##
     # Pulls orders from a Lims API object and saves them to the local database.
     class PullWorker
-      attr_reader :lims_api, :start_date
+      attr_reader :lims_api, :start_date, :accession_numbers
 
       include Utils # for logger
 
       LIMS_LOG_PATH = Rails.root.join('log', 'lims')
+      UNMAPPED_ORDER_REASON = 'Order not mapped to LIMS: pull worker does not create orders'
+      DECEASED_PATIENT_REASON = "Order dated after patient's death"
 
-      def initialize(lims_api, start_date: nil)
+      def initialize(lims_api, start_date: nil, accession_numbers: [], patient_id: nil)
         @lims_api = lims_api
         @start_date = start_date
+        @accession_numbers = accession_numbers
+        @patient_id = patient_id
       end
 
       ##
@@ -21,7 +27,7 @@ module Lab
       def pull_orders(batch_size: 10_000, **)
         logger.info("Retrieving LIMS orders starting from #{last_seq}")
 
-        lims_api.consume_orders(from: last_seq, limit: batch_size, start_date: start_date, **) do |order_dto, context|
+        lims_api.consume_orders(from: last_seq, limit: batch_size, start_date: start_date, accession_numbers: accession_numbers, **) do |order_dto, context|
           logger.debug("Retrieved order ##{order_dto[:tracking_number]}: #{order_dto}")
 
           patient = find_patient_by_nhid(order_dto[:patient][:id], order_dto[:tracking_number])
@@ -167,45 +173,96 @@ module Lab
         name1.casecmp?(name2)
       end
 
+      ##
+      # Applies a LIMS order to the local order it is mapped to.
+      #
+      # Orders are only ever created in the EMR, never by the pull worker.
+      # find_patient_by_nhid only lets an order through when a local order with
+      # the same accession number already exists, so creating one here would
+      # always produce a duplicate. Orders without a LIMS mapping (e.g. legacy
+      # orders, or new orders the push worker has not sent yet) are skipped and
+      # recorded once in lab_lims_failed_imports for review. So are orders
+      # dated after the patient's death.
+      #
+      # Returns the updated order, or nil if the order was skipped.
       def save_order(patient, order_dto)
         raise MissingAccessionNumber if order_dto[:tracking_number].blank?
 
         logger.info("Importing LIMS order ##{order_dto[:tracking_number]}")
+
+        death_date = death_date_before_order(patient, order_dto)
+        if death_date
+          order_date = lims_order_date(order_dto)
+          logger.warn("Not importing order ##{order_dto[:tracking_number]}: dated #{order_date}, after patient's death on #{death_date}")
+          record_skipped_order(order_dto, DECEASED_PATIENT_REASON, { order_date:, death_date: })
+          return nil
+        end
+
         mapping = find_order_mapping_by_lims_id(order_dto[:_id])
 
-        ActiveRecord::Base.transaction do
-          if mapping
-            order = update_order(patient, mapping.order_id, order_dto)
-            mapping.update(pulled_at: Time.now)
-          else
-            order = create_order(patient, order_dto)
-            mapping = LimsOrderMapping.create(lims_id: order_dto[:_id],
-                                              order_id: order['id'],
-                                              pulled_at: Time.now,
-                                              revision: order_dto['_rev'])
-          end
+        unless mapping
+          logger.warn("Not creating order ##{order_dto[:tracking_number]} from LIMS: no LIMS mapping for local order")
+          record_skipped_order(order_dto, UNMAPPED_ORDER_REASON)
+          return nil
+        end
+
+        @tests_added_from_lims = false
+        @lab_data_changed = false
+        order = ActiveRecord::Base.transaction do
+          order = update_order(patient, mapping.order_id, order_dto)
+          mapping.update(pulled_at: Time.now)
 
           order
         end
-      end
 
-      def create_order(patient, order_dto)
-        logger.debug("Creating order ##{order_dto['_id']}")
-        order = OrdersService.order_test(order_dto.to_order_service_params(patient_id: patient.patient_id))
-
-        # Extract and save status trails from NLIMS
-        save_status_trails_from_nlims(order, order_dto)
-
-        # Update results if present
-        update_results(order, order_dto['test_results']) unless order_dto['test_results'].empty?
+        # After the commit, so whatever rebuilds on this event sees the new tests.
+        publish_tests_added(patient, mapping.order_id, order_dto) if @tests_added_from_lims
+        publish_result_details_saved(patient, mapping.order_id) if @lab_data_changed
 
         order
+      end
+
+      ##
+      # Returns the patient's death date if the order is dated after it, else nil.
+      #
+      # Orders dated on or before the death date are still imported, so results
+      # for samples drawn before death keep arriving.
+      def death_date_before_order(patient, order_dto)
+        person = Person.unscoped.find_by(person_id: patient.patient_id)
+        return nil unless person && ActiveModel::Type::Boolean.new.cast(person.dead) && person.death_date
+
+        death_date = person.death_date.to_date
+        death_date if lims_order_date(order_dto) > death_date
+      end
+
+      def lims_order_date(order_dto)
+        raise LimsException, 'Order missing created date' if order_dto[:date_created].blank?
+
+        Utils.parse_date(order_dto[:date_created]).to_date
+      end
+
+      # The REST pull re-selects skipped orders on every run, so each one is
+      # recorded only once instead of adding a row per run.
+      def record_skipped_order(order_dto, reason, diff = nil)
+        LimsFailedImport.find_or_create_by!(lims_id: order_dto[:_id],
+                                            tracking_number: order_dto[:tracking_number],
+                                            reason:) do |failed_import|
+          failed_import.patient_nhid = order_dto.dig(:patient, :id)
+          failed_import.diff = diff&.to_json
+        end
+      rescue StandardError => e
+        logger.error("Failed to record skipped order ##{order_dto[:tracking_number]}: #{e.message}")
       end
 
       def update_order(patient, order_id, order_dto)
         logger.debug("Updating order ##{order_dto['_id']}")
-        order = OrdersService.update_order(order_id, order_dto.to_order_service_params(patient_id: patient.patient_id)
-                                                              .merge(force_update: 'true'))
+        params = order_dto.to_order_service_params(patient_id: patient.patient_id)
+        params[:location_id] ||= Lab::OrderLocationResolver.location_id_for_order_id(order_id, facility_name: order_dto[:sending_facility])
+        keep_local_specimen(order_id, params) unless specimen_update_allowed?(order_id)
+        order = OrdersService.update_order(order_id, params.merge(force_update: 'true'))
+
+        # Before the status trails and results, which only land on tests the order has
+        add_tests_from_lims(order_id, order_dto['lims_tests'])
 
         # Extract and save status trails from NLIMS
         save_status_trails_from_nlims(order, order_dto)
@@ -213,7 +270,82 @@ module Lab
         # Update results if present
         update_results(order, order_dto['test_results']) unless order_dto['test_results'].empty?
 
+        # Units, ranges, remarks and culture, also when the lab changed them after
+        # the results were first saved
+        @lab_data_changed = true if ResultDetails.apply_from_nlims(order_id, order_dto['nlims_tests'])
+
         order
+      end
+
+      ##
+      # Creates the tests the lab (e.g. IBLIS) added to the order after it left
+      # the EMR: every test on the LIMS order that the local order never had.
+      # A test the EMR voided is not brought back.
+      def add_tests_from_lims(order_id, lims_tests)
+        return if lims_tests.blank?
+
+        lab_order = Lab::LabOrder.unscoped.find(order_id)
+        lims_tests.each do |lims_test|
+          test_concept = Utils.find_concept_by_name(Utils.translate_test_name(lims_test['name']))
+          unless test_concept
+            logger.warn("Not adding LIMS test '#{lims_test['name']}' to order ##{lab_order.accession_number}: unknown test name")
+            next
+          end
+          next if LabTest.unscoped.exists?(order_id:, value_coded: test_concept.concept_id)
+
+          logger.info("Adding LIMS test '#{lims_test['name']}' to order ##{lab_order.accession_number}")
+          TestsService.create_tests(lab_order, lims_test['date'], [{ concept_id: test_concept.concept_id }])
+          @tests_added_from_lims = true
+        end
+      end
+
+      # Statuses, rejection reasons or result details changed: rebuild the
+      # patient's lab data in CouchDB, like any other saved result
+      def publish_result_details_saved(patient, order_id)
+        ActiveSupport::Notifications.instrument('lab.results_saved', patient_id: patient.patient_id, order_id:,
+                                                                     timestamp: Time.current)
+      end
+
+      def publish_tests_added(patient, order_id, order_dto)
+        ActiveSupport::Notifications.instrument(
+          'lab.tests_added',
+          patient_id: patient.patient_id,
+          order_id:,
+          accession_number: order_dto[:tracking_number],
+          timestamp: Time.current
+        )
+      end
+
+      ##
+      # LIMS may only set the specimen of an order whose sample has not been
+      # drawn yet (specimen 'Unknown') and that has no results. Any other order
+      # keeps its local specimen, so a sync can never change or discontinue an
+      # order that has already been drawn or resulted.
+      def specimen_update_allowed?(order_id)
+        order = Lab::LabOrder.unscoped.find(order_id)
+
+        order.concept_id == unknown_specimen_concept_id && !order_has_results?(order_id)
+      end
+
+      def keep_local_specimen(order_id, params)
+        local_specimen_id = Lab::LabOrder.unscoped.find(order_id).concept_id
+        lims_specimen_id = params.dig(:specimen, :concept_id)
+
+        if lims_specimen_id.present? && lims_specimen_id.to_i != local_specimen_id
+          logger.info("Keeping local specimen ##{local_specimen_id} on order ##{order_id}, ignoring LIMS specimen ##{lims_specimen_id}")
+        end
+
+        params[:specimen] = { concept_id: local_specimen_id }
+      end
+
+      def unknown_specimen_concept_id
+        @unknown_specimen_concept_id ||= ConceptName.find_by(name: Lab::Metadata::UNKNOWN_SPECIMEN)&.concept_id
+      end
+
+      def order_has_results?(order_id)
+        result_concept = ConceptName.where(name: Lab::Metadata::TEST_RESULT_CONCEPT_NAME).select(:concept_id)
+
+        Observation.unscoped.where(order_id:, concept_id: result_concept, voided: 0).exists?
       end
 
       def update_results(order, lims_results)
@@ -245,6 +377,7 @@ module Lab
           ResultsService.create_results(test.id, { provider_id: User.current.person_id,
                                                    date: Utils.parse_date(test_results['result_date'] || result_date,
                                                                           order[:order_date].to_s),
+                                                   location_id: Lab::OrderLocationResolver.location_id_for_test(test),
                                                    comments: "LIMS import: Entered by: #{creator}",
                                                    measures: })
         end
@@ -255,7 +388,7 @@ module Lab
         test_concept = Utils.find_concept_by_name(test_name)
         raise "Unknown test name, #{test_name}!" unless test_concept
 
-        LabTest.find_by(order_id:, value_coded: test_concept.concept_id)
+        LabTest.unscoped.find_by(order_id:, value_coded: test_concept.concept_id, voided: 0)
       end
 
       def find_measure(_order, indicator_name, value)
@@ -342,6 +475,7 @@ module Lab
           logger.error("Order not found: #{order_id}")
           return
         end
+        location_id = Lab::OrderLocationResolver.location_id_for_order(lab_order)
 
         # sample_statuses is an array of single-key hashes like:
         # [{ "20260225120000" => { "status" => "Drawn", ... } }, { "20260225130000" => { ... } }]
@@ -359,19 +493,22 @@ module Lab
               next
             end
 
-            # Skip if this status has already been recorded for this order (regardless of timestamp)
-            if Observation.unscoped.exists?(
+            updated_by = ResultDetails.status_by(status_data)
+
+            # Skip if this status has already been recorded for this order (regardless of timestamp),
+            # but keep a rejection reason the lab added later
+            existing_status = Observation.unscoped.find_by(
               person_id: lab_order.patient_id,
               order_id: order_id,
               concept_id: order_status_concept.concept_id,
               value_text: status_data['status'],
               voided: 0
             )
+            if existing_status
+              @lab_data_changed = true if ResultDetails.fill_status_reason(existing_status, updated_by)
               logger.debug("Order status already recorded: #{status_data['status']} for order ##{order_id}")
               next
             end
-
-            updated_by = status_data['updated_by'] || {}
 
             begin
               Observation.create!(
@@ -382,10 +519,12 @@ module Lab
                 value_text: status_data['status'], # Store status as text
                 obs_datetime: timestamp,
                 comments: updated_by.to_json,
-                creator: User.current&.user_id || 1,
+                creator: User.current&.user_id,
+                location_id:,
                 date_created: Time.now,
                 uuid: SecureRandom.uuid
               )
+              @lab_data_changed = true
               logger.info("Created order status trail: #{status_data['status']} at #{timestamp}")
             rescue StandardError => e
               logger.error("Failed to save order status trail: #{e.message}")
@@ -412,8 +551,9 @@ module Lab
           test_concept = Utils.find_concept_by_name(Utils.translate_test_name(test_name))
           next unless test_concept
 
-          test = Lab::LabTest.find_by(order_id: order['order_id'], value_coded: test_concept.concept_id)
+          test = Lab::LabTest.unscoped.find_by(order_id: order['order_id'], value_coded: test_concept.concept_id, voided: 0)
           next unless test
+          location_id = Lab::OrderLocationResolver.location_id_for_test(test)
 
           # Process each status in the trail
           statuses.each do |timestamp_key, status_data|
@@ -428,16 +568,21 @@ module Lab
               next
             end
 
-            # Skip if this status has already been recorded for this test (regardless of timestamp)
-            next if Observation.unscoped.exists?(
+            updated_by = ResultDetails.status_by(status_data)
+
+            # Skip if this status has already been recorded for this test (regardless of timestamp),
+            # but keep a rejection reason the lab added later
+            existing_status = Observation.unscoped.find_by(
               person_id: test.person_id,
               obs_group_id: test.obs_id,
               concept_id: test_status_concept.concept_id,
               value_text: status_data['status'],
               voided: 0
             )
-
-            updated_by = status_data['updated_by'] || {}
+            if existing_status
+              @lab_data_changed = true if ResultDetails.fill_status_reason(existing_status, updated_by)
+              next
+            end
 
             begin
               Observation.create!(
@@ -448,10 +593,12 @@ module Lab
                 value_text: status_data['status'], # Store status as text
                 obs_datetime: timestamp,
                 comments: updated_by.to_json,
-                creator: User.current&.user_id || 1,
+                creator: User.current&.user_id,
+                location_id:,
                 date_created: Time.now,
                 uuid: SecureRandom.uuid
               )
+              @lab_data_changed = true
               logger.info("Created test status trail: #{status_data['status']} at #{timestamp} for #{test_name}")
             rescue StandardError => e
               logger.error("Failed to save test status trail for #{test_name}: #{e.message}")

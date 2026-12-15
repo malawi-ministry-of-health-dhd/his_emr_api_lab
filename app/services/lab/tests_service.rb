@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative 'order_location_resolver'
+
 module Lab
   ##
   # Manage tests that have been ordered through the ordering service.
@@ -13,7 +15,7 @@ module Lab
         Lab::UpdatePatientOrdersJob.perform_later(patient_id) if patient_id
 
         tests = filter_tests(tests, test_type_id: filters.delete(:test_type_id),
-                                    patient_id: filters.delete(:patient_id),
+                                    patient_id:,
                                     patient: filters.delete(:patient))
 
         tests = filter_tests_by_results(tests) if %w[1 true].include?(filters[:pending_results]&.downcase)
@@ -29,6 +31,7 @@ module Lab
         raise InvalidParameterError, 'tests are required' if tests_params.nil? || tests_params.empty?
 
         Lab::LabTest.transaction do
+          location_id = Lab::OrderLocationResolver.location_id_for_order(order)
           tests_params.map do |params|
             concept_id = params[:concept_id]
             concept_id = Concept.find_concept_by_uuid(params[:concept]).id if concept_id.nil?
@@ -40,6 +43,7 @@ module Lab
               order_id: order.order_id,
               person_id: order.patient_id,
               obs_datetime: date&.to_time || Time.now,
+              location_id:,
               value_coded: concept_id
             )
 
@@ -112,32 +116,36 @@ module Lab
         end
 
         timestamp = date || test.obs_datetime || Time.now
+        # A test added to an order still waiting for its sample is requested too; otherwise it is drawn
+        order = Lab::LabOrder.find_by(order_id: test.order_id)
+        status = order && Lab::OrdersService.awaiting_draw?(order) ? 'Requested' : 'Drawn'
 
-        # Check if 'Drawn' status already exists for this test
+        # Check if the initial status already exists for this test
         return if Observation.unscoped.exists?(
           person_id: test.person_id,
           obs_group_id: test.obs_id,
           concept_id: test_status_concept.concept_id,
-          value_text: 'Drawn',
+          value_text: status,
           voided: 0
         )
 
-        # Create status observation with 'Drawn' as initial status
+        # Create status observation with the initial status
+        location_id = Lab::OrderLocationResolver.location_id_for_test(test)
         Observation.create!(
           person_id: test.person_id,
           encounter_id: test.encounter_id,
           obs_group_id: test.obs_id, # Link to parent test observation
           concept_id: test_status_concept.concept_id,
-          value_text: 'Drawn', # Store status as text
+          value_text: status, # Store status as text
           obs_datetime: timestamp,
-          status: 'FINAL',
           comments: {
             'first_name' => User.current&.person&.names&.first&.given_name,
             'last_name' => User.current&.person&.names&.first&.family_name,
             'id' => User.current&.user_id&.to_s,
             'phone_number' => nil
           }.to_json,
-          creator: User.current&.user_id || 1,
+          creator: User.current&.user_id,
+          location_id:,
           date_created: Time.now,
           uuid: SecureRandom.uuid
         )
