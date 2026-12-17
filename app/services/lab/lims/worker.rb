@@ -23,27 +23,71 @@ module Lab
         Process.waitall
       end
 
+      ##
+      # Pushes orders to every NLIMS target. Each target gets its own process,
+      # so an unreachable target doesn't hold up the others.
       def self.start_push_worker(start_date: nil, accession_numbers: [], patient_id: nil)
-        start_worker('push_worker', accession_numbers: accession_numbers, patient_id: patient_id) do
-          worker = PushWorker.new(lims_api, start_date: start_date, accession_numbers: accession_numbers, patient_id: patient_id)
+        each_target_in_own_process do |target|
+          start_worker("push_worker#{target_suffix(target)}", accession_numbers: accession_numbers, patient_id: patient_id) do
+            worker = PushWorker.new(lims_api(target), start_date: start_date, accession_numbers: accession_numbers,
+                                                      patient_id: patient_id, target: target)
 
-          worker.push_orders # (wait: true)
+            worker.push_orders # (wait: true)
+          end
         end
       end
 
       def self.start_acknowledgement_worker(start_date: nil, accession_numbers: [], patient_id: nil)
-        start_worker('acknowledgement_worker', accession_numbers: accession_numbers, patient_id: patient_id) do
-          worker = AcknowledgementWorker.new(lims_api, start_date: start_date, accession_numbers: accession_numbers, patient_id: patient_id)
-          worker.push_acknowledgement
+        each_target_in_own_process do |target|
+          start_worker("acknowledgement_worker#{target_suffix(target)}", accession_numbers: accession_numbers,
+                                                                         patient_id: patient_id) do
+            worker = AcknowledgementWorker.new(lims_api(target), start_date: start_date, accession_numbers: accession_numbers,
+                                                                 patient_id: patient_id, target: target)
+            worker.push_acknowledgement
+          end
         end
       end
 
+      ##
+      # Pulls updates from every NLIMS target, one target after the other in
+      # this process, so no two pulls write to the same order at once. Local
+      # targets (labs) go first: their results arrive there before master.
       def self.start_pull_worker(start_date: nil, accession_numbers: [], patient_id: nil)
         start_worker('pull_worker', accession_numbers: accession_numbers, patient_id: patient_id) do
-          worker = PullWorker.new(lims_api, start_date: start_date, accession_numbers: accession_numbers, patient_id: patient_id)
+          failed_targets = pull_order_targets.reject do |target|
+            pull_orders_from(target, start_date:, accession_numbers:, patient_id:)
+          end
 
-          worker.pull_orders
+          raise "Failed to pull orders from LIMS targets: #{failed_targets.join(', ')}" if failed_targets.any?
         end
+      end
+
+      ##
+      # Returns false if the pull failed. A target that can't be reached is
+      # skipped (not a failure): with several targets, waiting on every order's
+      # request to an unreachable one would hold up the next pull from the others.
+      def self.pull_orders_from(target, start_date:, accession_numbers:, patient_id:)
+        api = lims_api(target)
+        return true if skip_unreachable_target?(api)
+
+        Rails.logger.info("Pulling orders from LIMS target #{target}")
+        PullWorker.new(api, start_date:, accession_numbers:, patient_id:, target:).pull_orders
+        true
+      rescue StandardError => e
+        Rails.logger.error("Failed to pull orders from LIMS target #{target}: #{e.class} - #{e.message}")
+        false
+      end
+
+      ##
+      # With several targets, a pull skips one that doesn't answer a ping
+      # (Api::RestApi#reachable?, 5 s), instead of waiting on each order's
+      # request to it. With a single target, nothing is skipped, as before.
+      def self.skip_unreachable_target?(api)
+        return false unless target_names.size > 1 && api.respond_to?(:reachable?)
+        return false if api.reachable?
+
+        Rails.logger.warn("Skipping pull from LIMS target #{api.target}: not reachable")
+        true
       end
 
       def self.start_realtime_pull_worker(start_date: nil, accession_numbers: [], patient_id: nil)
@@ -99,8 +143,40 @@ module Lab
         false
       end
 
-      def self.lims_api
-        Lab::Lims::ApiFactory.create_api
+      def self.lims_api(target = Lab::Lims::Config::MASTER_TARGET)
+        Lab::Lims::ApiFactory.create_api(target:)
+      end
+
+      def self.target_names
+        Lab::Lims::ApiFactory.target_names
+      end
+
+      # Locals first, master last (see start_pull_worker)
+      def self.pull_order_targets
+        names = target_names
+        (names - [Lab::Lims::Config::MASTER_TARGET]) + (names & [Lab::Lims::Config::MASTER_TARGET])
+      end
+
+      # Lock and log names keep their old names for master, so a site with only
+      # master behaves exactly as before.
+      def self.target_suffix(target)
+        target.to_s == Lab::Lims::Config::MASTER_TARGET ? '' : "_#{target}"
+      end
+
+      ##
+      # Runs the block for each NLIMS target. With one target it runs in this
+      # process, as before; with more, each runs in its own forked process.
+      def self.each_target_in_own_process(&block)
+        names = target_names
+        return names.each(&block) if names.size == 1
+
+        pids = names.to_h { |target| [fork { block.call(target) }, target] }
+        failed_targets = pids.filter_map do |pid, target|
+          _pid, status = Process.wait2(pid)
+          target unless status.success?
+        end
+
+        raise "LIMS worker failed for targets: #{failed_targets.join(', ')}" if failed_targets.any?
       end
     end
   end

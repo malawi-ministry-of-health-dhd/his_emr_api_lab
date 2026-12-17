@@ -8,6 +8,12 @@ module Lab
       #
       # Primarily meant as a dummy for testing environments.
       class BlackholeApi
+        attr_reader :target
+
+        def initialize(target: Lab::Lims::Config::MASTER_TARGET)
+          @target = target.to_s
+        end
+
         def create_order(order_dto); end
 
         def update_order(order_dto); end

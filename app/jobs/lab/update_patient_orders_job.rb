@@ -31,8 +31,22 @@ module Lab
           break false
         end
 
-        worker = Lab::Lims::PullWorker.new(Lab::Lims::ApiFactory.create_api, start_date: SYNC_WINDOW.ago)
-        worker.pull_orders(patient_id:)
+        # One target after the other, locals first (see Lab::Lims::Worker.start_pull_worker);
+        # a failing target doesn't stop the others.
+        failures = Lab::Lims::Worker.pull_order_targets.filter_map do |target|
+          lims_api = Lab::Lims::ApiFactory.create_api(target:)
+          # An unreachable target is skipped (not a failure): otherwise each of
+          # the patient's orders would wait on it, holding this patient's lock.
+          next if Lab::Lims::Worker.skip_unreachable_target?(lims_api)
+
+          worker = Lab::Lims::PullWorker.new(lims_api, start_date: SYNC_WINDOW.ago, target:)
+          worker.pull_orders(patient_id:)
+          nil
+        rescue StandardError => e
+          Rails.logger.error("Failed to update patient #{patient_id}'s orders from LIMS target #{target}: #{e.class} - #{e.message}")
+          e
+        end
+        raise failures.first if failures.any?
 
         true
       end

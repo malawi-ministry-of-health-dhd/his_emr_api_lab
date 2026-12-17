@@ -135,6 +135,47 @@ RSpec.describe Lab::Lims::Api::RestApi do
     it 'checks every order when specific accession numbers are asked for' do
       expect(due(accession_numbers: ['XKCH1'])).to include(just_pulled)
     end
+
+    it "only uses this target's mappings" do
+      lab_api = described_class.new({ protocol: 'http', host: 'lab.example', port: 3009, username: 'u', password: 'p' },
+                                    target: 'lab')
+
+      expect(lab_api.send(:mappings_due_for_results_check, nil, [])).to be_empty
+    end
+  end
+
+  describe '#reachable?' do
+    it 'is true when NLIMS answers' do
+      allow(RestClient::Request).to receive(:execute).and_return(double('response'))
+
+      expect(api.reachable?).to be(true)
+    end
+
+    it 'is true when NLIMS answers with an HTTP error' do
+      response = double('response', code: 401, body: '{}')
+      allow(RestClient::Request).to receive(:execute).and_raise(RestClient::Unauthorized.new(response))
+
+      expect(api.reachable?).to be(true)
+    end
+
+    # Timeouts are RestClient::ExceptionWithResponse subclasses, but carry no response
+    it 'is false when connecting times out' do
+      allow(RestClient::Request).to receive(:execute).and_raise(RestClient::Exceptions::OpenTimeout)
+
+      expect(api.reachable?).to be(false)
+    end
+
+    it 'is false when reading times out' do
+      allow(RestClient::Request).to receive(:execute).and_raise(RestClient::Exceptions::ReadTimeout)
+
+      expect(api.reachable?).to be(false)
+    end
+
+    it 'is false when the connection is refused' do
+      allow(RestClient::Request).to receive(:execute).and_raise(Errno::ECONNREFUSED)
+
+      expect(api.reachable?).to be(false)
+    end
   end
 
   describe 'push and pull against a live NLIMS', :nlims do

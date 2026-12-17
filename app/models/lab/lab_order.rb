@@ -45,7 +45,9 @@ module Lab
             class_name: 'Observation',
             foreign_key: :order_id
 
+    # Mapping for the master NLIMS. Use Lab::LimsOrderMapping.for_target for others.
     has_one :mapping,
+            -> { where(lims_target: Lab::Lims::Config::MASTER_TARGET) },
             class_name: '::Lab::LimsOrderMapping',
             foreign_key: :order_id
 

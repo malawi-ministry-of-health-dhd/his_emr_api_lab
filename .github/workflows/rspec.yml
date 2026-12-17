@@ -41,13 +41,22 @@ jobs:
       - uses: actions/checkout@v4
 
       # mysql2 builds against libmysqlclient; the schema is loaded with the mysql CLI.
+      # Newer runner images already have them; reinstalling would upgrade the
+      # image's mysql-server too, whose post-install script fails there.
       - name: Install MySQL client libraries
-        run: sudo apt-get update && sudo apt-get install -y libmysqlclient-dev mysql-client
+        run: |
+          if dpkg -s libmysqlclient-dev mysql-client >/dev/null 2>&1; then
+            echo "MySQL client libraries already installed"
+          else
+            sudo apt-get update && sudo apt-get install -y --no-upgrade libmysqlclient-dev mysql-client
+          fi
 
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: .ruby-version
+          # Latest 3.2.x: newer runner images only carry each series' latest patch
+          # release, not .ruby-version's 3.2.0 (kept for local rbenv setups).
+          ruby-version: '3.2'
           bundler-cache: true
 
       # db/structure.sql (the host apps' schema) contains stored functions,

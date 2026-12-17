@@ -14,8 +14,15 @@ module Lab
       Location.current = Location.find(encounter.location_id) if encounter&.location_id
       Location.current ||= Location.find_by_name('ART clinic')
 
-      worker = Lab::Lims::PushWorker.new(Lab::Lims::ApiFactory.create_api)
-      worker.push_order(order)
+      failures = Lab::Lims::ApiFactory.create_apis.filter_map do |lims_api|
+        Lab::Lims::PushWorker.new(lims_api).push_order(order)
+        nil
+      rescue StandardError => e
+        # The other targets still get the void; the push worker retries this one later
+        Rails.logger.error("Failed to void order ##{order_id} in LIMS target #{lims_api.target}: #{e.class} - #{e.message}")
+        e
+      end
+      raise failures.first if failures.any?
 
       # Publish notification that order has been voided
       ActiveSupport::Notifications.instrument(
