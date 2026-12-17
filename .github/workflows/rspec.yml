@@ -47,7 +47,9 @@ jobs:
       - name: Set up Ruby
         uses: ruby/setup-ruby@v1
         with:
-          ruby-version: .ruby-version
+          # Latest 3.2.x: newer runner images only carry each series' latest patch
+          # release, not .ruby-version's 3.2.0 (kept for local rbenv setups).
+          ruby-version: '3.2'
           bundler-cache: true
 
       # db/structure.sql (the host apps' schema) contains stored functions,
