@@ -20,8 +20,11 @@ module Lab
         # Name of the NLIMS target this Api talks to (see Lab::Lims::Config.targets)
         attr_reader :target
 
-        def initialize(config, target: Lab::Lims::Config::MASTER_TARGET)
-          @config = config
+        # The NLIMS settings come as one hash (RestApi.new(config, target: 'lab'))
+        # or, as callers have always been able to, as keywords
+        # (RestApi.new(protocol: 'http', host: ...)).
+        def initialize(config = nil, target: Lab::Lims::Config::MASTER_TARGET, **settings)
+          @config = config || settings
           @target = target.to_s
         end
 

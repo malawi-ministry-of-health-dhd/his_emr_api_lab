@@ -17,7 +17,8 @@ RSpec.describe Lab::AcknowledgementService do
   end
 
   def map_order(target)
-    Lab::LimsOrderMapping.create!(order:, lims_id: order.accession_number, lims_target: target, pushed_at: Time.now)
+    Lab::LimsOrderMapping.create!(order_id: order.order_id, lims_id: order.accession_number, lims_target: target,
+                                  pushed_at: Time.now)
   end
 
   def pending(target)

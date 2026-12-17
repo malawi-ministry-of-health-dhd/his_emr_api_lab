@@ -71,7 +71,7 @@ RSpec.describe Lab::Lims::PushWorker do
       subject.push_order_by_id(order.order_id)
 
       expect(Lab::LimsOrderMapping.where(order_id: order.order_id).pluck(:lims_target)).to eq(['master'])
-      expect(order.reload.mapping).to be_present
+      expect(Lab::LabOrder.find(order.order_id).mapping).to be_present
     end
 
     it 'creates the order on every target, with a mapping per target' do
