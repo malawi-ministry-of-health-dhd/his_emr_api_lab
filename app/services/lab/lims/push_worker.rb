@@ -5,18 +5,20 @@ module Lab
     ##
     # Pushes all local orders to a LIMS Api object.
     class PushWorker
-      attr_reader :lims_api, :start_date, :accession_numbers, :patient_id
+      attr_reader :lims_api, :start_date, :accession_numbers, :patient_id, :target
 
       include Utils # for logger
 
       SECONDS_TO_WAIT_FOR_ORDERS = 30
       START_DATE = Time.parse('2024-09-03').freeze
 
-      def initialize(lims_api, start_date: nil, accession_numbers: [], patient_id: nil)
+      def initialize(lims_api, start_date: nil, accession_numbers: [], patient_id: nil, target: nil)
         @lims_api = lims_api
         @start_date = start_date
         @accession_numbers = accession_numbers
         @patient_id = patient_id
+        # NLIMS target the orders go to; its mappings record what was pushed there
+        @target = Utils.lims_target(lims_api, target)
       end
 
       def push_orders(batch_size: 1000, wait: false)
@@ -48,10 +50,10 @@ module Lab
       ##
       # Pushes given order to LIMS queue
       def push_order(order)
-        logger.info("Pushing order ##{order.order_id}")
+        logger.info("Pushing order ##{order.order_id} to #{target}")
 
         order_dto = Lab::Lims::OrderSerializer.serialize_order(order)
-        mapping = Lab::LimsOrderMapping.find_by(order_id: order.order_id)
+        mapping = target_mappings.find_by(order_id: order.order_id)
 
         ActiveRecord::Base.transaction do
           if mapping && ![0, false].include?(order.voided)
@@ -66,7 +68,7 @@ module Lab
             else
               mapping.update(pushed_at: Time.now, result_push_status: true)
             end
-          elsif order_dto[:_id] && Lab::LimsOrderMapping.where(lims_id: order_dto[:_id]).exists?
+          elsif order_dto[:_id] && target_mappings.where(lims_id: order_dto[:_id]).exists?
             # HACK: v1.1.7 had a bug where duplicates of recently created orders where being created by
             # the pull worker. This here detects those duplicates and voids them.
             Rails.logger.warn("Duplicate accession number found: #{order_dto[:_id]}, skipping order...")
@@ -74,7 +76,7 @@ module Lab
           else
             Rails.logger.info("Creating order ##{order_dto[:accession_number]} in LIMS")
             update = lims_api.create_order(order_dto)
-            Lab::LimsOrderMapping.create!(order:, lims_id: update['id'], revision: update['rev'],
+            Lab::LimsOrderMapping.create!(order:, lims_id: update['id'], revision: update['rev'], lims_target: target,
                                           pushed_at: Time.now, result_push_status: false)
           end
         end
@@ -93,6 +95,10 @@ module Lab
 
       private
 
+      def target_mappings
+        Lab::LimsOrderMapping.for_target(target)
+      end
+
       def orders_pending_sync(batch_size)
         return new_orders.limit(batch_size) if new_orders.exists?
 
@@ -103,7 +109,7 @@ module Lab
 
       def new_orders
         Rails.logger.debug('Looking for new orders that need to be created in LIMS...')
-        query = Lab::LabOrder.where.not(order_id: Lab::LimsOrderMapping.all.select(:order_id))
+        query = Lab::LabOrder.where.not(order_id: target_mappings.select(:order_id))
                              .where("accession_number IS NOT NULL AND accession_number !=''")
 
         query = if start_date
@@ -118,12 +124,12 @@ module Lab
 
       def updated_orders
         Rails.logger.debug('Looking for recently updated orders that need to be pushed to LIMS...')
-        last_updated = Lab::LimsOrderMapping.select('MAX(updated_at) AS last_updated')
-                                            .first
-                                            .last_updated
+        last_updated = target_mappings.select('MAX(updated_at) AS last_updated')
+                                      .first
+                                      .last_updated
 
         Lab::LabOrder.left_joins(:results)
-                     .joins(:mapping)
+                     .joins(target_mapping_join)
                      .where('orders.discontinued_date > :last_updated
                              OR obs.date_created > orders.date_created AND lab_lims_order_mappings.result_push_status = 0',
                             last_updated:)
@@ -135,7 +141,7 @@ module Lab
         Rails.logger.debug('Looking for voided orders that are being tracked by LIMS...')
         orders = Lab::LabOrder.unscoped
                      .where(order_type: OrderType.where(name: Lab::Metadata::ORDER_TYPE_NAME),
-                            order_id: Lab::LimsOrderMapping.all.select(:order_id),
+                            order_id: target_mappings.select(:order_id),
                             voided: 1)
         orders = orders.where(accession_number: accession_numbers) if accession_numbers.any?
         orders = orders.where(patient_id: patient_id) if patient_id
@@ -158,8 +164,15 @@ module Lab
           order.void('DUplicate created by bug in HIS-EMR-API-Lab v1.1.7')
         else
           duplicate_order.void('Duplicate created by bug in HIS-EMR-API-Lab v1.1.7')
-          Lab::LimsOrderMapping.find_by_lims_id(order.accession_number)&.destroy
+          target_mappings.find_by(lims_id: order.accession_number)&.destroy
         end
+      end
+
+      def target_mapping_join
+        Lab::LabOrder.sanitize_sql_array(
+          ['INNER JOIN lab_lims_order_mappings ON lab_lims_order_mappings.order_id = orders.order_id
+            AND lab_lims_order_mappings.lims_target = ?', target]
+        )
       end
 
       def order_has_results?(order)

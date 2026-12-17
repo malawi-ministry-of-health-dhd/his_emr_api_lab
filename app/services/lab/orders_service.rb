@@ -438,7 +438,7 @@ module Lab
         config = YAML.load_file(config_path)
         return false unless config['lims_api']
 
-        # fetch from the rest api and check if it exists
+        # fetch from the rest api and check if it exists (master target only)
         lims_api = Lab::Lims::ApiFactory.create_api
         lims_api.verify_tracking_number(accession_number).present?
       rescue StandardError => e

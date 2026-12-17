@@ -7,7 +7,7 @@ module Lab
     ##
     # Pulls orders from a Lims API object and saves them to the local database.
     class PullWorker
-      attr_reader :lims_api, :start_date, :accession_numbers
+      attr_reader :lims_api, :start_date, :accession_numbers, :target
 
       include Utils # for logger
 
@@ -15,11 +15,13 @@ module Lab
       UNMAPPED_ORDER_REASON = 'Order not mapped to LIMS: pull worker does not create orders'
       DECEASED_PATIENT_REASON = "Order dated after patient's death"
 
-      def initialize(lims_api, start_date: nil, accession_numbers: [], patient_id: nil)
+      def initialize(lims_api, start_date: nil, accession_numbers: [], patient_id: nil, target: nil)
         @lims_api = lims_api
         @start_date = start_date
         @accession_numbers = accession_numbers
         @patient_id = patient_id
+        # NLIMS target pulled from; only its mappings are used and marked as pulled
+        @target = Utils.lims_target(lims_api, target)
       end
 
       ##
@@ -621,7 +623,7 @@ module Lab
       end
 
       def find_order_mapping_by_lims_id(lims_id)
-        mapping = Lab::LimsOrderMapping.find_by(lims_id:)
+        mapping = Lab::LimsOrderMapping.for_target(target).find_by(lims_id:)
         return nil unless mapping
 
         return mapping if Lab::LabOrder.where(order_id: mapping.order_id).exists?

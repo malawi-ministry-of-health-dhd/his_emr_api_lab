@@ -17,8 +17,31 @@ module Lab
         # samples) would otherwise be fetched from NLIMS on every pull.
         RESULTS_RECHECK_INTERVAL = 30.minutes
 
-        def initialize(config)
+        # Name of the NLIMS target this Api talks to (see Lab::Lims::Config.targets)
+        attr_reader :target
+
+        def initialize(config, target: Lab::Lims::Config::MASTER_TARGET)
           @config = config
+          @target = target.to_s
+        end
+
+        REACHABILITY_TIMEOUT = 5 # seconds
+
+        ##
+        # Whether this NLIMS answers at all (GET /api/v1/ping needs no token).
+        # Any HTTP response counts: only a connection failure or timeout doesn't.
+        def reachable?
+          RestClient::Request.execute(method: :get, url: expand_uri('ping'), timeout: REACHABILITY_TIMEOUT)
+          true
+        rescue RestClient::ExceptionWithResponse => e
+          # Timeouts are ExceptionWithResponse subclasses too, but without a response
+          return true if e.response
+
+          Rails.logger.warn("LIMS target #{target} not reachable: #{e.class} - #{e.message}")
+          false
+        rescue StandardError => e
+          Rails.logger.warn("LIMS target #{target} not reachable: #{e.class} - #{e.message}")
+          false
         end
 
         def create_order(order_dto)
@@ -275,12 +298,22 @@ module Lab
           response_body['data']['token']
         end
 
+        # One token per target: each NLIMS issues its own.
         def authentication_token=(token)
-          Thread.current[:lims_authentication_token] = token
+          Thread.current[authentication_token_key] = token
         end
 
         def authentication_token
-          Thread.current[:lims_authentication_token]
+          Thread.current[authentication_token_key]
+        end
+
+        def authentication_token_key
+          :"lims_authentication_token_#{target}"
+        end
+
+        # Mappings of orders pushed to this Api's NLIMS target
+        def target_mappings
+          Lab::LimsOrderMapping.for_target(target)
         end
 
         ##
@@ -712,7 +745,7 @@ module Lab
           unknown_specimen = ConceptName.where(name: Lab::Metadata::UNKNOWN_SPECIMEN)
                                         .select(:concept_id)
           orders = Lab::LabOrder.where(concept_id: unknown_specimen)
-                                .where.not(accession_number: Lab::LimsOrderMapping.select(:lims_id))
+                                .where.not(accession_number: target_mappings.select(:lims_id))
           orders = orders.where(patient_id:) if patient_id
           orders = orders.where('orders.date_created >= ?', start_date) if start_date
           orders = orders.where(accession_number: accession_numbers) if accession_numbers.any?
@@ -735,9 +768,9 @@ module Lab
         # Skips orders pulled within RESULTS_RECHECK_INTERVAL, unless a patient's
         # orders or specific accession numbers were asked for (a manual re-sync).
         def mappings_due_for_results_check(patient_id, accession_numbers)
-          return Lab::LimsOrderMapping.all if patient_id.present? || accession_numbers.any?
+          return target_mappings if patient_id.present? || accession_numbers.any?
 
-          Lab::LimsOrderMapping.where('pulled_at IS NULL OR pulled_at < ?', RESULTS_RECHECK_INTERVAL.ago)
+          target_mappings.where('pulled_at IS NULL OR pulled_at < ?', RESULTS_RECHECK_INTERVAL.ago)
         end
 
         def orders_without_reason(patient_id = nil, start_date: nil, accession_numbers: [])
@@ -745,7 +778,7 @@ module Lab
           orders = Lab::LabOrder.joins(:reason_for_test)
                                 .merge(Observation.where(value_coded: nil, value_text: nil))
                                 .limit(1000)
-                                .where.not(accession_number: Lab::LimsOrderMapping.select(:lims_id))
+                                .where.not(accession_number: target_mappings.select(:lims_id))
           orders = orders.where(patient_id:) if patient_id
           orders = orders.where('orders.date_created >= ?', start_date) if start_date
           orders = orders.where(accession_number: accession_numbers) if accession_numbers.any?

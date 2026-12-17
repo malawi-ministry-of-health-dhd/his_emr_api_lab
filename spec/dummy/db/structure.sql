@@ -1728,6 +1728,22 @@ CREATE TABLE `lab_lims_failed_imports` (
   KEY `index_lab_lims_failed_imports_on_tracking_number` (`tracking_number`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
+DROP TABLE IF EXISTS `lab_lims_acknowledgement_pushes`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!50503 SET character_set_client = utf8mb4 */;
+CREATE TABLE `lab_lims_acknowledgement_pushes` (
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `order_id` int NOT NULL,
+  `test` int NOT NULL,
+  `lims_target` varchar(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_unicode_ci NOT NULL,
+  `pushed_at` datetime NOT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `index_lab_lims_ack_pushes_on_order_test_target` (`order_id`,`test`,`lims_target`),
+  CONSTRAINT `fk_rails_lab_lims_ack_pushes_order_id` FOREIGN KEY (`order_id`) REFERENCES `orders` (`order_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_unicode_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
 DROP TABLE IF EXISTS `lab_lims_order_mappings`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
@@ -1741,9 +1757,11 @@ CREATE TABLE `lab_lims_order_mappings` (
   `updated_at` datetime NOT NULL,
   `revision` varchar(256) CHARACTER SET utf8mb3 COLLATE utf8mb3_unicode_ci DEFAULT NULL,
   `result_push_status` tinyint(1) DEFAULT '0',
+  `lims_target` varchar(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_unicode_ci NOT NULL DEFAULT 'master',
   PRIMARY KEY (`id`),
   KEY `fk_rails_0171384638` (`order_id`),
   KEY `index_lab_lims_order_mappings_on_lims_id` (`lims_id`),
+  KEY `index_lab_lims_order_mappings_on_order_id_and_lims_target` (`order_id`,`lims_target`),
   CONSTRAINT `fk_rails_0171384638` FOREIGN KEY (`order_id`) REFERENCES `orders` (`order_id`)
 ) ENGINE=InnoDB AUTO_INCREMENT=8 DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
@@ -1772,7 +1790,8 @@ DROP TABLE IF EXISTS `lims_acknowledgement_statuses`;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
 CREATE TABLE `lims_acknowledgement_statuses` (
-  `order_id` int NOT NULL AUTO_INCREMENT,
+  `id` bigint NOT NULL AUTO_INCREMENT,
+  `order_id` int NOT NULL,
   `test` int NOT NULL,
   `date_received` datetime NOT NULL,
   `date_pushed` datetime DEFAULT NULL,
@@ -1782,7 +1801,8 @@ CREATE TABLE `lims_acknowledgement_statuses` (
   `voided_by` int DEFAULT NULL,
   `date_voided` datetime DEFAULT NULL,
   `void_reason` varchar(255) CHARACTER SET utf8mb3 COLLATE utf8mb3_unicode_ci DEFAULT NULL,
-  PRIMARY KEY (`order_id`),
+  PRIMARY KEY (`id`),
+  KEY `index_lims_acknowledgement_statuses_on_order_id_and_test` (`order_id`,`test`),
   KEY `fk_rails_c856923164` (`test`),
   KEY `fk_rails_331e1d9232` (`voided_by`),
   CONSTRAINT `fk_rails_331e1d9232` FOREIGN KEY (`voided_by`) REFERENCES `users` (`user_id`),
@@ -7790,5 +7810,8 @@ INSERT INTO `schema_migrations` (version) VALUES
 ('20260119104240'),
 ('20260119104241'),
 ('20260128111557'),
-('20260226065149');
+('20260226065149'),
+('20261217100000'),
+('20261217100001'),
+('20261218090000');
 

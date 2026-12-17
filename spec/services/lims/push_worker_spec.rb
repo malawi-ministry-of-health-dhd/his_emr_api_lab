@@ -62,4 +62,48 @@ RSpec.describe Lab::Lims::PushWorker do
       # TODO: Add more checks...
     end
   end
+
+  describe 'NLIMS targets' do
+    let(:lab_api) { DummyLimsApi.new }
+    let(:lab_worker) { Lab::Lims::PushWorker.new(lab_api, target: 'lab') }
+
+    it 'records pushes to master by default' do
+      subject.push_order_by_id(order.order_id)
+
+      expect(Lab::LimsOrderMapping.where(order_id: order.order_id).pluck(:lims_target)).to eq(['master'])
+      expect(order.reload.mapping).to be_present
+    end
+
+    it 'creates the order on every target, with a mapping per target' do
+      subject.push_order_by_id(order.order_id)
+      lab_worker.push_order_by_id(order.order_id)
+
+      expect(lims_api.created_order[:tracking_number]).to eq(order.accession_number)
+      expect(lab_api.created_order[:tracking_number]).to eq(order.accession_number)
+      expect(Lab::LimsOrderMapping.where(order_id: order.order_id).pluck(:lims_target)).to contain_exactly('master', 'lab')
+    end
+
+    it 'creates the order on a target that has not got it yet, even when master has it' do
+      subject.push_order_by_id(order.order_id)
+      lab_worker.push_order_by_id(order.order_id)
+
+      expect(lab_api.updated_order).to be_nil
+      expect(lab_api.created_order).to be_present
+    end
+
+    it 'updates the order only on the target it was pushed to' do
+      lab_worker.push_order_by_id(order.order_id) # create on lab
+      lab_worker.push_order_by_id(order.order_id) # update on lab
+
+      expect(lab_api.updated_order).to be_present
+      expect(Lab::LimsOrderMapping.for_target('master').where(order_id: order.order_id)).to be_empty
+    end
+
+    it 'finds new orders per target' do
+      subject.push_order_by_id(order.order_id)
+
+      expect(subject.send(:new_orders).where(order_id: order.order_id)).to be_empty
+      expect(lab_worker.send(:new_orders).where(order_id: order.order_id)).to exist
+    end
+  end
 end

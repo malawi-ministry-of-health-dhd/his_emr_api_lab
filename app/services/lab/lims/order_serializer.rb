@@ -18,7 +18,8 @@ module Lab
           location = get_location(serialized_order.location_id, order)
 
           Lims::OrderDto.new(
-            _id: Lab::LimsOrderMapping.find_by(order: order)&.lims_id || serialized_order.accession_number,
+            _id: Lab::LimsOrderMapping.for_target(Lab::Lims::Config::MASTER_TARGET).find_by(order: order)&.lims_id ||
+                 serialized_order.accession_number,
             tracking_number: serialized_order.accession_number,
             sending_facility: location.name,
             receiving_facility: serialized_order.target_lab || location.name,

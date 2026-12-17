@@ -30,6 +30,14 @@ module Lab
         TEST_NAME_MAPPINGS.fetch(test_name.downcase, test_name)
       end
 
+      ##
+      # The NLIMS target a worker works against: the one given, else the one
+      # lims_api talks to, else master.
+      def self.lims_target(lims_api, target = nil)
+        target ||= lims_api.target if lims_api.respond_to?(:target)
+        (target.presence || Lab::Lims::Config::MASTER_TARGET).to_s
+      end
+
       def self.structify(object)
         if object.is_a?(Hash)
           object.each_with_object(OpenStruct.new) do |kv_pair, struct|
